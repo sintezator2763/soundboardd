@@ -10,12 +10,14 @@ permissions:
 
 concurrency:
   group: appimage-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   appimage:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     env:
       RUNTIME_REV: fedfad51acc2860b2916a1eef32ba4a500ff31ef
     steps:
@@ -35,7 +37,14 @@ jobs:
       - name: Check Rust sources
         run: |
           cargo fmt --all --check
-          cargo test --locked
+          cargo test --locked --release
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(cargo metadata --offline --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "soundboardd").version')
+          printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Fetch and verify packaging tools
         run: |
@@ -70,17 +79,46 @@ jobs:
           ARCH=x86_64 bash "$source_dir/scripts/docker/build-with-docker.sh"
 
       - name: Package and smoke-test AppImage
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           APPIMAGETOOL="$TOOLS_DIR/appimagetool" \
           APPIMAGE_RUNTIME="$TOOLS_DIR/runtime-output/runtime-x86_64" \
           SOUNDBOARDD_LINKER="$TOOLS_DIR/link-x86_64" \
           packaging/build-appimage.sh
+          mv dist/soundboardd-x86_64.AppImage "dist/soundboardd-${VERSION}-x86_64.AppImage"
 
       - name: Upload AppImage for one day
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: soundboardd-x86_64
-          path: dist/soundboardd-x86_64.AppImage
+          name: soundboardd-${{ steps.version.outputs.value }}-x86_64
+          path: dist/soundboardd-${{ steps.version.outputs.value }}-x86_64.AppImage
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: appimage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: soundboardd-${{ needs.appimage.outputs.version }}-x86_64
+
+      - name: Publish new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.appimage.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            printf 'Release %s already exists.\n' "$tag"
+            exit 0
+          fi
+          gh release create "$tag" "soundboardd-${VERSION}-x86_64.AppImage" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
+            --notes "Automated build."

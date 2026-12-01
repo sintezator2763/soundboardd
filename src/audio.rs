@@ -12,9 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, RwLock};
@@ -148,7 +146,6 @@ pub struct Audio {
 pub struct AudioRuntime {
     thread: Option<JoinHandle<()>>,
     probe: Option<JoinHandle<()>>,
-    _cleanup: Option<AudioGuard>,
 }
 
 impl Audio {
@@ -160,11 +157,6 @@ impl Audio {
         let probe = thread::spawn(move || probe_capture(requests, probe_events));
         let positions = Positions::default();
         let engine_positions = positions.clone();
-        let cleanup = AudioGuard::start()
-            .inspect_err(|error| {
-                eprintln!("soundboardd: не удалось запустить очистку аудиомаршрута: {error}");
-            })
-            .ok();
         let thread = thread::spawn(move || Engine::new(settings, events, engine_positions).run(rx));
         (
             Self {
@@ -176,7 +168,6 @@ impl Audio {
             AudioRuntime {
                 thread: Some(thread),
                 probe: Some(probe),
-                _cleanup: cleanup,
             },
         )
     }
@@ -776,50 +767,6 @@ impl VoiceInput {
             frame[1] += value[1] * gain;
         }
     }
-}
-
-struct AudioGuard {
-    child: Child,
-    pipe: ChildStdin,
-}
-
-impl AudioGuard {
-    fn start() -> std::io::Result<Self> {
-        let mut child = std::process::Command::new("/proc/self/exe")
-            .arg("--audio-cleanup")
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let pipe = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("Missing cleanup pipe"))?;
-        Ok(Self { child, pipe })
-    }
-}
-
-impl Drop for AudioGuard {
-    fn drop(&mut self) {
-        let _ = self.pipe.write_all(b"1");
-        let _ = self.child.wait();
-    }
-}
-
-pub fn cleanup_on_parent_exit() -> Result<()> {
-    let count = std::io::stdin()
-        .read(&mut [0u8])
-        .map_err(|e| e.to_string())?;
-    if count != 0 {
-        return Ok(());
-    }
-    for _ in 0..20 {
-        if let Ok(_exclusive) = crate::ipc::listen() {
-            return Connection::open()?.clear_stale();
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    Ok(())
 }
 
 #[derive(Default)]

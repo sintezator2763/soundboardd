@@ -46,7 +46,6 @@ fn run() -> Result<()> {
             );
             return Ok(());
         }
-        Some("--audio-cleanup") => return audio::cleanup_on_parent_exit(),
         Some("--list") => {
             for clip in Library::load(&root)?.clips {
                 println!("{}\t{}", clip.id, clip.name);
@@ -95,15 +94,8 @@ fn run() -> Result<()> {
     let _instance = listener.try_clone().map_err(|error| error.to_string())?;
     let (writer, writes) = library::Writer::start(root.clone());
     let (audio, audio_runtime) = audio::Audio::new(library.settings.clone());
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            request_exit as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            request_exit as *const () as libc::sighandler_t,
-        );
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        unsafe { libc::signal(signal, request_exit as *const () as libc::sighandler_t) };
     }
 
     let mut viewport = egui::ViewportBuilder::default()
