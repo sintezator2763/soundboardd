@@ -17,7 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      TOOLS_DIR: ${{ runner.temp }}/soundboardd
       RUNTIME_REV: fedfad51acc2860b2916a1eef32ba4a500ff31ef
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -26,6 +25,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          printf 'TOOLS_DIR=%s/soundboardd\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libopus-dev libpulse-dev pkg-config
           rustup update stable --no-self-update
