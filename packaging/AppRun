@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+export MESA_SHADER_CACHE_DISABLE=true
+export __GL_SHADER_DISK_CACHE=0
+appdir=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+exec "$appdir/usr/bin/soundboardd" "$@"

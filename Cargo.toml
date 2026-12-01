@@ -1,0 +1,21 @@
+[package]
+name = "soundboardd"
+version = "0.1.4"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+async-std = "1"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+global-hotkey = "0.7"
+libc = "0.2"
+libpulse-binding = "2"
+opus = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", features = ["all"] }
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+
+[profile.release]
+strip = true

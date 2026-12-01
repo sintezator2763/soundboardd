@@ -1,0 +1,303 @@
+--- a/src/runtime/runtime.c
++++ b/src/runtime/runtime.c
+@@ -669,35 +669,17 @@
+             "  --appimage-extract [<pattern>]  Extract content from embedded filesystem image\n"
+             "                                  If pattern is passed, only extract matching\n"
+             "                                  files\n"
+-            "  --appimage-extract-and-run      Temporarily extract content from embedded\n"
+-            "                                  filesystem image, run contained application,\n"
+-            "                                  then delete temporarily extracted content\n"
++            "  --appimage-extract-and-run      Run from memory (same as direct launch)\n"
+             "  --appimage-help                 Print this help\n"
+             "  --appimage-mount                Mount embedded filesystem image and print\n"
+             "                                  mount point and wait for kill with Ctrl-C\n"
+             "  --appimage-offset               Print byte offset to start of embedded\n"
+             "                                  filesystem image\n"
+-            "  --appimage-portable-home        Create a portable home folder to use as $HOME\n"
+-            "  --appimage-portable-config      Create a portable config folder to use as\n"
+-            "                                  $XDG_CONFIG_HOME\n"
+             "  --appimage-signature            Print digital signature embedded in AppImage\n"
+             "  --appimage-updateinfo[rmation]  Print update info embedded in AppImage\n"
+             "  --appimage-version              Print version of AppImage runtime\n"
+             "\n"
+-            "Portable home:\n"
+-            "\n"
+-            "  If you would like the application contained inside this AppImage to store its\n"
+-            "  data alongside this AppImage rather than in your home directory, then you can\n"
+-            "  place a directory named\n"
+-            "\n"
+-            "  %s.home\n"
+-            "\n"
+-            "  Or you can invoke this AppImage with the --appimage-portable-home option,\n"
+-            "  which will create this directory for you. As long as the directory exists\n"
+-            "  and is neither moved nor renamed, the application contained inside this\n"
+-            "  AppImage to store its data in this directory rather than in your home\n"
+-            "  directory\n"
+-            "\n"
++            "Application: %s\n\n"
+             "License:\n"
+             "  This executable contains code from\n"
+             "  * runtime, licensed under the terms of\n"
+@@ -724,7 +706,7 @@
+         char portable_dir[PATH_MAX];
+         char fullpath[PATH_MAX];
+ 
+-        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath));
++        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath) - 1);
+         if (length < 0) {
+             fprintf(stderr, "Error getting realpath for %s\n", appimage_path);
+             exit(EXIT_FAILURE);
+@@ -1463,6 +1445,76 @@
+     }
+ }
+ 
++static int run_from_memory(const char *image, const char *path, char **argv) {
++    sqfs fs;
++    if (sqfs_open_image(&fs, image, (size_t) fs_offset)) {
++        fprintf(stderr, "Cannot open the embedded filesystem\n");
++        return EXIT_EXECERROR;
++    }
++
++    sqfs_inode inode;
++    bool found = false;
++    int fd = -1;
++    if (sqfs_inode_get(&fs, &inode, sqfs_inode_root(&fs)) ||
++        sqfs_lookup_path(&fs, &inode, "usr/bin/soundboardd", &found) ||
++        !found || !S_ISREG(inode.base.mode)) {
++        fprintf(stderr, "Cannot find the embedded soundboardd executable\n");
++        goto done;
++    }
++
++    fd = memfd_create("soundboardd", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++    if (fd < 0) {
++        perror("memfd_create");
++        goto done;
++    }
++    for (sqfs_off_t offset = 0; offset < inode.xtra.reg.file_size;) {
++        char buffer[64 * 1024];
++        sqfs_off_t count = sizeof(buffer);
++        if (sqfs_read_range(&fs, &inode, offset, &count, buffer) || count <= 0) {
++            fprintf(stderr, "Cannot read the embedded executable\n");
++            goto done;
++        }
++        for (size_t copied = 0; copied < (size_t) count;) {
++            ssize_t n = write(fd, buffer + copied, (size_t) count - copied);
++            if (n < 0 && errno == EINTR)
++                continue;
++            if (n <= 0) {
++                perror("Write executable to memory");
++                goto done;
++            }
++            copied += (size_t) n;
++        }
++        offset += count;
++    }
++
++    if (fchmod(fd, S_IRUSR | S_IXUSR) != 0 ||
++        fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
++        perror("Seal executable");
++        goto done;
++    }
++    if (setenv("APPIMAGE", path, 1) != 0 ||
++        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) != 0 ||
++        setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
++        perror("Set launch environment");
++        goto done;
++    }
++
++    sqfs_destroy(&fs);
++    sqfs_fd_close(fs.fd);
++    extern char **environ;
++    fexecve(fd, argv, environ);
++    perror("Execute embedded soundboardd");
++    close(fd);
++    return EXIT_EXECERROR;
++
++done:
++    if (fd >= 0)
++        close(fd);
++    sqfs_destroy(&fs);
++    sqfs_fd_close(fs.fd);
++    return EXIT_EXECERROR;
++}
++
+ int main(int argc, char* argv[]) {
+     const bool verbose = (getenv("VERBOSE") != NULL);
+     if (verbose) {
+@@ -1487,16 +1539,6 @@
+         strcpy(argv0_path, getenv("TARGET_APPIMAGE"));
+     }
+ 
+-    // temporary directories are required in a few places
+-    // therefore we implement the detection of the temp base dir at the top of the code to avoid redundancy
+-    char temp_base[PATH_MAX] = P_tmpdir;
+-
+-    {
+-        const char* const TMPDIR = getenv("TMPDIR");
+-        if (TMPDIR != NULL)
+-            strcpy(temp_base, getenv("TMPDIR"));
+-    }
+-
+     fs_offset = appimage_get_elf_size(appimage_path);
+ 
+     // error check
+@@ -1511,7 +1553,7 @@
+     if (arg && strcmp(arg, "appimage-help") == 0) {
+         char fullpath[PATH_MAX];
+ 
+-        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath));
++        ssize_t length = readlink(appimage_path, fullpath, sizeof(fullpath) - 1);
+         if (length < 0) {
+             fprintf(stderr, "Error getting realpath for %s\n", appimage_path);
+             exit(EXIT_EXECERROR);
+@@ -1561,7 +1603,7 @@
+ 
+     if (getenv("TARGET_APPIMAGE") == NULL) {
+         // If we are operating on this file itself
+-        ssize_t len = readlink(appimage_path, fullpath, sizeof(fullpath));
++        ssize_t len = readlink(appimage_path, fullpath, sizeof(fullpath) - 1);
+         if (len < 0) {
+             perror("Failed to obtain absolute path");
+             exit(EXIT_EXECERROR);
+@@ -1577,101 +1619,6 @@
+         free(abspath);
+     }
+ 
+-    if (getenv("APPIMAGE_EXTRACT_AND_RUN") != NULL || (arg && strcmp(arg, "appimage-extract-and-run") == 0)) {
+-        char* hexlified_digest = NULL;
+-
+-        // calculate MD5 hash of file, and use it to make extracted directory name "content-aware"
+-        // see https://github.com/AppImage/AppImageKit/issues/841 for more information
+-        {
+-            FILE* f = fopen(appimage_path, "rb");
+-            if (f == NULL) {
+-                perror("Failed to open AppImage file");
+-                exit(EXIT_EXECERROR);
+-            }
+-
+-            Md5Context ctx;
+-            Md5Initialise(&ctx);
+-
+-            char buf[4096];
+-            size_t bytes_read;
+-            while ((bytes_read = fread(buf, sizeof(char), sizeof(buf), f)) > 0) {
+-                Md5Update(&ctx, buf, (uint32_t) bytes_read);
+-            }
+-
+-            MD5_HASH digest;
+-            Md5Finalise(&ctx, &digest);
+-
+-            hexlified_digest = appimage_hexlify((const char*)digest.bytes, sizeof(digest.bytes));
+-        }
+-
+-        char* prefix = malloc(strlen(temp_base) + 20 + strlen(hexlified_digest) + 2);
+-        strcpy(prefix, temp_base);
+-        strcat(prefix, "/appimage_extracted_");
+-        strcat(prefix, hexlified_digest);
+-        free(hexlified_digest);
+-
+-        if (!extract_appimage(appimage_path, prefix, NULL, false, verbose)) {
+-            fprintf(stderr, "Failed to extract AppImage\n");
+-            exit(EXIT_EXECERROR);
+-        }
+-
+-        int pid;
+-        if ((pid = fork()) == -1) {
+-            int error = errno;
+-            fprintf(stderr, "fork() failed: %s\n", strerror(error));
+-            exit(EXIT_EXECERROR);
+-        } else if (pid == 0) {
+-            const char apprun_fname[] = "AppRun";
+-            char* apprun_path = malloc(strlen(prefix) + 1 + strlen(apprun_fname) + 1);
+-            strcpy(apprun_path, prefix);
+-            strcat(apprun_path, "/");
+-            strcat(apprun_path, apprun_fname);
+-
+-            // create copy of argument list without the --appimage-extract-and-run parameter
+-            char* new_argv[argc];
+-            int new_argc = 0;
+-            new_argv[new_argc++] = strdup(apprun_path);
+-            for (int i = 1; i < argc; ++i) {
+-                if (strcmp(argv[i], "--appimage-extract-and-run") != 0) {
+-                    new_argv[new_argc++] = strdup(argv[i]);
+-                }
+-            }
+-            new_argv[new_argc] = NULL;
+-
+-            /* Setting some environment variables that the app "inside" might use */
+-            setenv("APPIMAGE", fullpath, 1);
+-            setenv("ARGV0", argv0_path, 1);
+-            setenv("APPDIR", prefix, 1);
+-
+-            set_portable_home_and_config(fullpath);
+-
+-            execv(apprun_path, new_argv);
+-
+-            int error = errno;
+-            fprintf(stderr, "Failed to run %s: %s\n", apprun_path, strerror(error));
+-
+-            free(apprun_path);
+-            exit(EXIT_EXECERROR);
+-        }
+-
+-        int status = 0;
+-        int rv = waitpid(pid, &status, 0);
+-        status = rv > 0 && WIFEXITED (status) ? WEXITSTATUS (status) : EXIT_EXECERROR;
+-
+-        if (getenv("NO_CLEANUP") == NULL) {
+-            if (!rm_recursive(prefix)) {
+-                fprintf(stderr, "Failed to clean up cache directory\n");
+-                if (status == 0)        /* avoid messing existing failure exit status */
+-                    status = EXIT_EXECERROR;
+-            }
+-        }
+-
+-        // template == prefix, must be freed only once
+-        free(prefix);
+-
+-        exit(status);
+-    }
+-
+     if(arg && (strcmp(arg,"appimage-updateinformation")==0 || strcmp(arg,"appimage-updateinfo")==0)) {
+         unsigned long offset = 0;
+         unsigned long length = 0;
+@@ -1694,16 +1641,32 @@
+         exit(0);
+     }
+ 
+-    portable_option(arg, appimage_path, "home");
+-    portable_option(arg, appimage_path, "config");
++    if (arg && strcmp(arg, "appimage-extract-and-run") == 0) {
++        for (int i = 1; i < argc; ++i) {
++            if (strcmp(argv[i], "--appimage-extract-and-run") == 0) {
++                memmove(&argv[i], &argv[i + 1], (argc - i) * sizeof(*argv));
++                break;
++            }
++        }
++        arg = NULL;
++    }
+ 
+-    // If there is an argument starting with appimage- (but not appimage-mount which is handled further down)
+-    // then stop here and print an error message
+-    if ((arg && strncmp(arg, "appimage-", 8) == 0) && (arg && strcmp(arg, "appimage-mount") != 0)) {
+-        fprintf(stderr, "--%s is not yet implemented in version %s\n", arg, GIT_COMMIT);
+-        exit(1);
++    if (!arg || strcmp(arg, "appimage-mount") != 0) {
++        if (arg && strncmp(arg, "appimage-", 8) == 0) {
++            fprintf(stderr, "Unsupported runtime option --%s\n", arg);
++            return EXIT_EXECERROR;
++        }
++        if (getenv("TARGET_APPIMAGE") != NULL) {
++            fprintf(stderr, "TARGET_APPIMAGE is for inspection only\n");
++            return EXIT_EXECERROR;
++        }
++        return run_from_memory(appimage_path, fullpath, argv);
+     }
+ 
++    const char* temp_base = getenv("TMPDIR");
++    if (temp_base == NULL)
++        temp_base = P_tmpdir;
++
+     int dir_fd, res;
+ 
+     size_t templen = strlen(temp_base);

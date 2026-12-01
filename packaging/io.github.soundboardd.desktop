@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=soundboardd
+Comment=Play sounds through your microphone
+Comment[ru]=Проигрывание звуков через микрофон
+Exec=soundboardd %F
+Icon=soundboardd
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=io.github.soundboardd
