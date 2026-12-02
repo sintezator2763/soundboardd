@@ -900,6 +900,8 @@ impl Board {
                         (
                             if self.voice {
                                 "Голос и клипы"
+                            } else if self.library.settings.voice {
+                                "Ожидание микрофона"
                             } else {
                                 "Только клипы"
                             },

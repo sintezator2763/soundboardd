@@ -7,6 +7,7 @@ use pulse::mainloop::standard::{IterateResult, Mainloop};
 use pulse::proplist::Proplist;
 use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet, PeekResult, SeekMode, State as StreamState, Stream};
+use pulse::volume::{ChannelVolumes, Volume};
 use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -33,6 +34,7 @@ const VOICE_FADE: usize = (RATE / 500) as usize;
 const PREVIEW_BACKLOG: usize = RATE as usize * FRAME_SIZE / 4;
 const MAX_VOICES: usize = 24;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
+const VOICE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -578,7 +580,7 @@ impl Connection {
         Ok(Output { stream })
     }
 
-    fn voice_input(&mut self, settings: &Settings) -> Result<VoiceInput> {
+    fn voice_stream(&mut self, settings: &Settings) -> Result<Stream> {
         let devices = self.devices()?;
         let input = devices
             .inputs
@@ -611,10 +613,10 @@ impl Connection {
             .connect_record(
                 Some(&input.name),
                 Some(&attr),
-                FlagSet::DONT_MOVE | FlagSet::ADJUST_LATENCY,
+                FlagSet::DONT_MOVE | FlagSet::ADJUST_LATENCY | FlagSet::START_UNMUTED,
             )
             .map_err(|error| format!("{error}"))?;
-        Ok(VoiceInput::new(stream))
+        Ok(stream)
     }
 }
 
@@ -651,6 +653,9 @@ impl Output {
 
 struct VoiceInput {
     stream: Stream,
+    connection: Connection,
+    started_at: Instant,
+    ready: bool,
     buffer: VecDeque<[f32; 2]>,
     phase: f64,
     rate: f64,
@@ -660,21 +665,44 @@ struct VoiceInput {
 }
 
 impl VoiceInput {
-    fn new(stream: Stream) -> Self {
-        Self {
+    fn open(settings: &Settings) -> Result<Self> {
+        let mut connection = Connection::open()?;
+        let stream = connection.voice_stream(settings)?;
+        Ok(Self {
             stream,
+            connection,
+            started_at: Instant::now(),
+            ready: false,
             buffer: VecDeque::with_capacity(VOICE_LIMIT),
             phase: 0.0,
             rate: 1.0,
             primed: false,
             hold: [0.0; 2],
             fade: 0,
-        }
+        })
     }
 
     fn collect(&mut self) -> Result<()> {
-        if self.stream.get_state() != StreamState::Ready {
-            return Ok(());
+        self.connection.pump()?;
+        match self.stream.get_state() {
+            StreamState::Ready => {}
+            StreamState::Failed | StreamState::Terminated => {
+                return Err("Микрофон отключён".into());
+            }
+            _ if self.started_at.elapsed() >= CONNECTION_TIMEOUT => {
+                return Err("Микрофон не ответил".into());
+            }
+            _ => return Ok(()),
+        }
+        if !self.ready {
+            let index = self.stream.get_index().ok_or("Микрофон недоступен")?;
+            let mut volume = ChannelVolumes::default();
+            volume.set(float_spec().channels, Volume::NORMAL);
+            self.connection
+                .context
+                .introspect()
+                .set_source_output_volume(index, &volume, None);
+            self.ready = true;
         }
         while self.stream.readable_size().unwrap_or(0) > 0 {
             match self.stream.peek().map_err(|error| format!("{error}"))? {
@@ -928,6 +956,8 @@ struct Engine {
     local: Option<Output>,
     virtual_out: Option<Output>,
     voice_input: Option<VoiceInput>,
+    voice_retry_at: Instant,
+    voice_error: Option<String>,
     preview: VecDeque<u8>,
     voices: Vec<Voice>,
     settings: Settings,
@@ -950,6 +980,8 @@ impl Engine {
             local: None,
             virtual_out: None,
             voice_input: None,
+            voice_retry_at: Instant::now(),
+            voice_error: None,
             preview: VecDeque::new(),
             voices: Vec::new(),
             idle_since: Instant::now(),
@@ -985,7 +1017,7 @@ impl Engine {
     fn route_status(&self) {
         self.emit(Event::Route {
             active: self.route.sink.is_some(),
-            voice: self.voice_input.is_some(),
+            voice: self.voice_input.as_ref().is_some_and(|input| input.ready),
         });
     }
 
@@ -1063,7 +1095,7 @@ impl Engine {
                     let connection = self.connection.as_mut().unwrap();
                     self.route.open(connection)?;
                     if self.voice_input.is_none() {
-                        self.set_voice_input()?;
+                        self.reset_voice_input();
                     }
                     Ok(())
                 });
@@ -1072,7 +1104,7 @@ impl Engine {
             }
             Command::Microphone(false) => {
                 self.virtual_out = None;
-                self.voice_input = None;
+                self.reset_voice_input();
                 if let Some(connection) = &mut self.connection {
                     self.route.close(connection);
                 }
@@ -1087,13 +1119,11 @@ impl Engine {
                 let voice_changed =
                     settings.voice != self.settings.voice || settings.mic != self.settings.mic;
                 self.settings = settings;
-                let result = if voice_changed {
-                    self.set_voice_input()
-                } else {
-                    Ok(())
-                };
+                if voice_changed {
+                    self.reset_voice_input();
+                }
                 self.route_status();
-                result
+                Ok(())
             }
             Command::Trigger(clip, path, pause_if_playing) => {
                 self.trigger(clip, path, pause_if_playing)
@@ -1135,15 +1165,39 @@ impl Engine {
         true
     }
 
-    fn set_voice_input(&mut self) -> Result<()> {
+    fn reset_voice_input(&mut self) {
         self.voice_input = None;
-        if self.settings.voice
-            && self.route.sink.is_some()
-            && let Some(connection) = &mut self.connection
-        {
-            self.voice_input = Some(connection.voice_input(&self.settings)?);
+        self.voice_retry_at = Instant::now();
+        self.voice_error = None;
+    }
+
+    fn update_voice_input(&mut self) {
+        if !self.settings.voice || self.route.sink.is_none() {
+            return;
         }
-        Ok(())
+        let was_ready = self.voice_input.as_ref().is_some_and(|input| input.ready);
+        let result = if let Some(input) = &mut self.voice_input {
+            input.collect()
+        } else if Instant::now() >= self.voice_retry_at {
+            VoiceInput::open(&self.settings).map(|input| self.voice_input = Some(input))
+        } else {
+            return;
+        };
+        if let Err(message) = result {
+            self.voice_input = None;
+            self.voice_retry_at = Instant::now() + VOICE_RETRY;
+            if self.voice_error.as_ref() != Some(&message) {
+                self.emit(Event::Error(message.clone()));
+                self.voice_error = Some(message);
+            }
+        }
+        let ready = self.voice_input.as_ref().is_some_and(|input| input.ready);
+        if ready {
+            self.voice_error = None;
+        }
+        if ready != was_ready {
+            self.route_status();
+        }
     }
 
     fn trigger(&mut self, clip: Clip, path: PathBuf, pause_if_playing: bool) -> Result<()> {
@@ -1286,17 +1340,7 @@ impl Engine {
             self.route.close(connection);
             errors.push("Вход soundboardd отключён".into());
         }
-        if let Some(input) = &mut self.voice_input {
-            let result = if stream_failed(&input.stream) {
-                Err("Микрофон отключён".into())
-            } else {
-                input.collect()
-            };
-            if let Err(message) = result {
-                self.voice_input = None;
-                errors.push(message);
-            }
-        }
+        self.update_voice_input();
         if !errors.is_empty() {
             self.route_status();
             self.emit(Event::Error(errors.join("\n")));
